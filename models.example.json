@@ -1,0 +1,19 @@
+{
+  "models": [
+    {
+      "id": "example/provider-a-model",
+      "priority": 1,
+      "provider": "provider-a"
+    },
+    {
+      "id": "example/provider-b-model",
+      "priority": 2,
+      "provider": "provider-b"
+    },
+    {
+      "id": "example/provider-c-model",
+      "priority": 3,
+      "provider": "provider-c"
+    }
+  ]
+}

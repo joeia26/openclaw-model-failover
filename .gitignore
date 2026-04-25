@@ -1,0 +1,14 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+*.pyo
+*.log
+*.bak
+*.tmp
+model-failover-state.json
+model-failover-changelog.md
+models.json
+notification.json
+.env
+.DS_Store

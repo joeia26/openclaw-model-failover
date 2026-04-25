@@ -1,0 +1,15 @@
+{
+  "active_channel": "feishu",
+  "channels": {
+    "feishu": {
+      "channel": "feishu",
+      "account": "default",
+      "target": ""
+    },
+    "weixin": {
+      "channel": "openclaw-weixin",
+      "account": "your-account-id",
+      "target": "your-target-id"
+    }
+  }
+}
