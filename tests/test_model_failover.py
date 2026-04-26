@@ -393,6 +393,41 @@ def test_scenario_09_keeps_current_when_already_best_available(monkeypatch):
     assert state["lastSwitchReason"] is None
 
 
+def test_scenario_20_does_not_force_probe_lower_priority_target_when_current_available(monkeypatch):
+    module = load_module()
+    models_cfg = base_models()
+    state = build_state(module, models_cfg, current=MODEL_A)
+    set_model(module, state, MODEL_A, 1, module.STATUS_AVAILABLE, success=3, last_probe_at=iso_ago(module, 60))
+    set_model(module, state, MODEL_B, 2, module.STATUS_AVAILABLE, success=3, last_probe_at=iso_ago(module, 1200))
+
+    probe_calls = []
+
+    def fake_probe(model_cfg):
+        probe_calls.append(model_cfg["id"])
+        raise AssertionError("should not force-probe a lower-priority target while current is available")
+
+    monkeypatch.setattr(module, "_get_recent_session_call", lambda model_id, max_age_sec=600: None)
+    monkeypatch.setattr(module, "_probe_openclaw_single", fake_probe)
+    monkeypatch.setattr(module, "save_json", lambda *args, **kwargs: None)
+
+    module.auto_mode(
+        state,
+        models_cfg,
+        detection_results(
+            models_cfg,
+            {
+                MODEL_A: {"ok": None, "observation": "stable_skip"},
+                MODEL_B: {"ok": None, "observation": "stable_skip"},
+            },
+        ),
+        dry_run=True,
+    )
+
+    assert probe_calls == []
+    assert state["currentDefault"] == MODEL_A
+    assert state["lastSwitchReason"] is None
+
+
 def test_scenario_10_second_failure_demotes_and_switches_away(monkeypatch, tmp_path):
     module = load_module()
     models_cfg = base_models()

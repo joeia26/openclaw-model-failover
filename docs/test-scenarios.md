@@ -27,6 +27,7 @@ The automated pytest suite covers these scenarios with temporary runtime files a
 | 17 | Unpin while already in AUTO | Script exits successfully without switching side effects |
 | 18 | Valid `models.json` | Models load and sort by priority |
 | 19 | Missing or malformed `models.json` | Script returns an error and records a fatal path where appropriate |
+| 20 | Current model is available with a stale lower-priority candidate | AUTO keeps the current model without force-probing the lower-priority candidate |
 
 ## Validation Boundaries
 

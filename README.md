@@ -47,7 +47,7 @@ AUTO mode:
 
 - switches up to a higher-priority available model
 - switches away when the current model is not available and another available model exists
-- force-probes stale switch targets before switching
+- force-probes stale switch targets before switching, only when that target is actually being evaluated for a switch
 - keeps the current model if no fresh available candidate exists
 
 PINNED mode:
@@ -61,6 +61,7 @@ Probe skipping:
 - an available model with recent successful session activity can skip probing for that run
 - a stable available model can skip routine probing for 30 minutes
 - stale switch targets still require a fresh probe before switching
+- lower-priority candidates are not force-probed while the current model remains available
 
 ## Repository layout
 

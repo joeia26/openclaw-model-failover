@@ -966,15 +966,19 @@ def auto_mode(state, models_cfg, detection_results, dry_run=False):
         save_json(STATE_PATH, state)
         return
 
-    # If the current model is not available and another available model exists, switch to the best available model
-    switch_candidates = [
-        mid for mid, info in sorted(model_statuses.items(), key=lambda x: x[1]['priority'])
-        if info['status'] == STATUS_AVAILABLE and mid != current
-    ]
-    target_model = _select_fresh_target(switch_candidates, models_cfg, state, model_statuses) if switch_candidates else None
+    # If the current model is not available, switch to the best fresh available model.
+    # Do not force-probe lower-priority standby targets while the current model is healthy.
+    target_model = None
+    if current_status != STATUS_AVAILABLE:
+        switch_candidates = [
+            mid for mid, info in sorted(model_statuses.items(), key=lambda x: x[1]['priority'])
+            if info['status'] == STATUS_AVAILABLE and mid != current
+        ]
+        target_model = _select_fresh_target(switch_candidates, models_cfg, state, model_statuses) if switch_candidates else None
+        if target_model:
+            model_statuses[target_model]['status'] = state['models'][target_model].get('status', STATUS_UNAVAILABLE)
+
     if target_model:
-        model_statuses[target_model]['status'] = state['models'][target_model].get('status', STATUS_UNAVAILABLE)
-    if target_model and current_status != STATUS_AVAILABLE:
         if not dry_run:
             notify_switching(current or 'unknown', target_model, 'Switch out: current model is not available')
             do_switch(state, target_model, 'AUTO Switch out: current model is not available')
