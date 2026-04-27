@@ -20,6 +20,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import model_failover_core as core
+
 # --- Path constants ---
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_JSON = BASE_DIR / 'models.json'
@@ -516,17 +518,7 @@ def _compute_status(current_status, successCount, failCount):
       - successCount 1~2 -> standby; still warming up
       - failCount = 1 -> keep current_status and leave successCount unchanged
     """
-    if failCount >= FAIL_FOR_UNAVAILABLE:
-        return STATUS_UNAVAILABLE
-    elif failCount == 1:
-        return current_status
-    elif successCount >= SUCCESS_FOR_AVAILABLE:
-        return STATUS_AVAILABLE
-    elif successCount >= SUCCESS_FOR_STANDBY:
-        return STATUS_STANDBY
-    else:
-        # When failCount=0 and successCount=0: keep current status
-        return current_status
+    return core._compute_status(current_status, successCount, failCount)
 
 
 def update_model_counters(state, model_id, is_healthy):
@@ -554,31 +546,15 @@ def update_model_counters(state, model_id, is_healthy):
 
 # --- State management ---
 def _new_model_state(priority):
-    return {
-        'successCount': 0,
-        'failCount': 0,
-        'status': STATUS_UNAVAILABLE,
-        'priority': priority,
-        'lastProbeAt': None,
-    }
+    return core._new_model_state(priority)
 
 
 def _normalize_model_runtime_fields(mc, priority):
-    if not isinstance(mc, dict):
-        mc = {}
-    return {
-        'successCount': mc.get('successCount', 0),
-        'failCount': mc.get('failCount', 0),
-        'status': mc.get('status', STATUS_UNAVAILABLE),
-        'priority': priority,
-        'lastProbeAt': mc.get('lastProbeAt') or mc.get('lastCheckAt'),
-    }
+    return core._normalize_model_runtime_fields(mc, priority)
 
 
 def _normalize_mode(mode):
-    if mode == 'PINNED':
-        return 'PINNED'
-    return 'AUTO'
+    return core._normalize_mode(mode)
 
 
 def _build_model_state_from_legacy_fields(state, models_cfg, current_default):
@@ -834,35 +810,16 @@ def do_switch(state, target_model, reason):
 # --- Helper functions ---
 def find_best_available(model_statuses):
     """Select the highest-priority available model; return None if none exists"""
-    candidates = []
-    for mid, info in model_statuses.items():
-        if info['status'] == STATUS_AVAILABLE:
-            candidates.append((info['priority'], mid))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda x: x[0])
-    return candidates[0][1]
+    return core.find_best_available(model_statuses)
 
 
 def observe_available_models(state, model_statuses):
     """Record whether any available model exists in this run and determine whether an ALL_DOWN edge occurred."""
-    any_available = any(info['status'] == STATUS_AVAILABLE for info in model_statuses.values())
-    had_any_available = state.get('lastAnyAvailable', False)
-    has_seen_available = state.get('hasSeenAvailable', False)
-    should_notify_all_down = (not any_available) and has_seen_available and had_any_available
-
-    if any_available:
-        state['hasSeenAvailable'] = True
-    state['lastAnyAvailable'] = any_available
-    return any_available, should_notify_all_down
+    return core.observe_available_models(state, model_statuses)
 
 
 def _observation_to_health(observation, ok):
-    if observation in {'session_success', 'probe_success'}:
-        return True
-    if observation == 'probe_failure':
-        return False
-    return None
+    return core._observation_to_health(observation, ok)
 
 
 def _target_is_fresh(model_id, state):
@@ -882,6 +839,8 @@ def _force_probe_target(model_cfg, state):
 def _select_fresh_target(candidate_ids, models_cfg, state, model_statuses=None):
     cfg_by_id = {m['id']: m for m in models_cfg}
     for model_id in candidate_ids:
+        if model_statuses is not None and model_statuses.get(model_id, {}).get('healthy') is False:
+            continue
         if _target_is_fresh(model_id, state):
             return model_id
         model_cfg = cfg_by_id.get(model_id)

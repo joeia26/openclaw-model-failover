@@ -28,6 +28,16 @@ The automated pytest suite covers these scenarios with temporary runtime files a
 | 18 | Valid `models.json` | Models load and sort by priority |
 | 19 | Missing or malformed `models.json` | Script returns an error and records a fatal path where appropriate |
 | 20 | Current model is available with a stale lower-priority candidate | AUTO keeps the current model without force-probing the lower-priority candidate |
+| 21 | First and third successful probes | First success enters `standby`; third consecutive success enters `available` |
+| 22 | Available model with recent successful session | Routine probe is skipped and the session observation counts as healthy |
+| 23 | Stale switch target fails forced probe | Candidate is excluded from the current decision even if persisted status remains `available` after one failure |
+| 24 | `ALL_DOWN` outage recovers and fails again | Alert is emitted once per transition from any available model to zero available models |
+| 25 | State/config current default mismatch | Startup reconciliation treats OpenClaw config as source of truth |
+| 26 | State normalization drops and adds models | Removed configured models are dropped; newly configured models are initialized as `unavailable`; `lastCheckAt` maps to `lastProbeAt` |
+| 27 | PINNED warning threshold and stable skip | `pinnedFailCount == 2` warns subject to cooldown; `stable_skip` leaves the counter unchanged |
+| 28 | Pinned model health recovers | `session_success` and `probe_success` reset `pinnedFailCount` |
+| 29 | Provider probe response classification | HTTP failures, JSON API errors, `type == "error"`, non-JSON bodies, and curl errors are failures |
+| 30 | Provider endpoint and auth selection | `anthropic-messages` probes `/v1/messages` with `x-api-key`; other/default probes `/v1/chat/completions` with bearer auth |
 
 ## Validation Boundaries
 

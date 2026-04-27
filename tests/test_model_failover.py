@@ -1,7 +1,6 @@
 import importlib.util
 import json
 import sys
-import uuid
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
@@ -15,7 +14,8 @@ MODEL_C = "backup/model-c"
 
 
 def load_module():
-    spec = importlib.util.spec_from_file_location(f"model_failover_{uuid.uuid4().hex}", SCRIPT_PATH)
+    sys.modules.pop("model_failover", None)
+    spec = importlib.util.spec_from_file_location("model_failover", SCRIPT_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.log = lambda msg: None
@@ -708,3 +708,317 @@ def test_scenario_19_main_sends_fatal_error_for_missing_or_malformed_models_json
 
     assert rc_malformed == 1
     assert len(malformed_calls) == 1
+
+
+def test_scenario_21_success_thresholds_enter_standby_then_available():
+    module = load_module()
+    state = {"models": {MODEL_A: {"successCount": 0, "failCount": 0, "status": module.STATUS_UNAVAILABLE}}}
+
+    module._update_model_health_cache(state, MODEL_A, True)
+    assert state["models"][MODEL_A]["successCount"] == 1
+    assert state["models"][MODEL_A]["failCount"] == 0
+    assert state["models"][MODEL_A]["status"] == module.STATUS_STANDBY
+
+    module._update_model_health_cache(state, MODEL_A, True)
+    assert state["models"][MODEL_A]["successCount"] == 2
+    assert state["models"][MODEL_A]["status"] == module.STATUS_STANDBY
+
+    module._update_model_health_cache(state, MODEL_A, True)
+    assert state["models"][MODEL_A]["successCount"] == 3
+    assert state["models"][MODEL_A]["status"] == module.STATUS_AVAILABLE
+
+
+def test_scenario_22_recent_session_skips_probe_and_counts_as_healthy(monkeypatch):
+    module = load_module()
+    models_cfg = [base_models()[0]]
+    state = build_state(module, models_cfg, current=MODEL_A)
+    last_probe_at = iso_ago(module, 4000)
+    set_model(module, state, MODEL_A, 1, module.STATUS_AVAILABLE, success=3, fail=0, last_probe_at=last_probe_at)
+
+    monkeypatch.setattr(module, "_get_recent_session_call", lambda model_id, max_age_sec=600: 1234567890)
+    monkeypatch.setattr(
+        module,
+        "_probe_openclaw_single",
+        lambda model_cfg: (_ for _ in ()).throw(AssertionError("recent session should skip probe")),
+    )
+
+    detections = module.detect_models(models_cfg, state)
+    model_statuses = module.build_model_statuses(state, models_cfg, detections)
+
+    _, ok, detail, observation = detections[0]
+    assert ok is True
+    assert detail == "(session active)"
+    assert observation == "session_success"
+    assert model_statuses[MODEL_A]["healthy"] is True
+    assert state["models"][MODEL_A]["successCount"] == 3
+    assert state["models"][MODEL_A]["failCount"] == 0
+    assert state["models"][MODEL_A]["lastProbeAt"] == last_probe_at
+
+
+def test_scenario_23_stale_target_failed_probe_is_excluded_even_if_status_remains_available(monkeypatch):
+    module = load_module()
+    models_cfg = base_models(include_c=True)
+    state = build_state(module, models_cfg, current=MODEL_C, has_seen_available=True, last_any_available=True)
+    set_model(module, state, MODEL_A, 1, module.STATUS_AVAILABLE, success=3, fail=0, last_probe_at=iso_ago(module, 1200))
+    set_model(module, state, MODEL_B, 2, module.STATUS_UNAVAILABLE, success=0, fail=2, last_probe_at=iso_ago(module, 60))
+    set_model(module, state, MODEL_C, 3, module.STATUS_UNAVAILABLE, success=0, fail=2, last_probe_at=iso_ago(module, 60))
+
+    probe_calls = []
+
+    def fake_probe(model_cfg):
+        probe_calls.append(model_cfg["id"])
+        return False, "first forced failure"
+
+    monkeypatch.setattr(module, "_get_recent_session_call", lambda model_id, max_age_sec=600: None)
+    monkeypatch.setattr(module, "_probe_openclaw_single", fake_probe)
+    monkeypatch.setattr(module, "save_json", lambda *args, **kwargs: None)
+
+    module.auto_mode(
+        state,
+        models_cfg,
+        detection_results(
+            models_cfg,
+            {
+                MODEL_A: {"ok": True, "observation": "stable_skip"},
+                MODEL_B: {"ok": False, "observation": "probe_failure"},
+                MODEL_C: {"ok": False, "observation": "probe_failure"},
+            },
+        ),
+        dry_run=True,
+    )
+
+    assert probe_calls == [MODEL_A]
+    assert state["models"][MODEL_A]["failCount"] == 1
+    assert state["models"][MODEL_A]["status"] == module.STATUS_AVAILABLE
+    assert state["currentDefault"] == MODEL_C
+    assert state["lastSwitchReason"] is None
+
+
+def test_scenario_24_all_down_alert_rearms_after_recovery(monkeypatch):
+    module = load_module()
+    models_cfg = base_models()
+    state = build_state(module, models_cfg, current=MODEL_A, has_seen_available=True, last_any_available=True)
+    notify_calls = []
+
+    monkeypatch.setattr(module, "notify_all_down", lambda statuses: notify_calls.append(sorted(statuses)) or (True, "ok"))
+    monkeypatch.setattr(module, "record_notify", lambda state_obj, notify_type, notify_result=None: None)
+    monkeypatch.setattr(module, "save_json", lambda *args, **kwargs: None)
+
+    for model in models_cfg:
+        set_model(module, state, model["id"], model["priority"], module.STATUS_UNAVAILABLE, fail=2)
+    down_detections = detection_results(
+        models_cfg,
+        {
+            MODEL_A: {"ok": False, "observation": "probe_failure"},
+            MODEL_B: {"ok": False, "observation": "probe_failure"},
+        },
+    )
+    module.auto_mode(state, models_cfg, down_detections, dry_run=False)
+    module.auto_mode(state, models_cfg, down_detections, dry_run=False)
+
+    set_model(module, state, MODEL_A, 1, module.STATUS_AVAILABLE, success=3, last_probe_at=iso_ago(module, 60))
+    set_model(module, state, MODEL_B, 2, module.STATUS_UNAVAILABLE, fail=2)
+    module.auto_mode(
+        state,
+        models_cfg,
+        detection_results(
+            models_cfg,
+            {
+                MODEL_A: {"ok": True, "observation": "probe_success"},
+                MODEL_B: {"ok": False, "observation": "probe_failure"},
+            },
+        ),
+        dry_run=False,
+    )
+
+    set_model(module, state, MODEL_A, 1, module.STATUS_UNAVAILABLE, fail=2)
+    module.auto_mode(state, models_cfg, down_detections, dry_run=False)
+
+    assert len(notify_calls) == 2
+
+
+def test_scenario_25_reconcile_uses_live_config_as_source_of_truth(monkeypatch, tmp_path):
+    module = load_module()
+    models_cfg = base_models()
+    configure_temp_env(monkeypatch, module, tmp_path, models_cfg, current=MODEL_B)
+    state = build_state(module, models_cfg, current=MODEL_A)
+
+    reconciled, changed = module.reconcile_state_config(state)
+
+    assert changed is True
+    assert reconciled["currentDefault"] == MODEL_B
+
+
+def test_scenario_26_normalize_drops_unknown_adds_missing_and_maps_last_check_at():
+    module = load_module()
+    models_cfg = base_models()
+    legacy_probe_at = "2026-04-25T10:00:00+08:00"
+    state = {
+        "mode": "AUTO",
+        "currentDefault": MODEL_A,
+        "models": {
+            MODEL_A: {
+                "successCount": 3,
+                "failCount": 0,
+                "status": module.STATUS_AVAILABLE,
+                "lastCheckAt": legacy_probe_at,
+            },
+            "removed/model": {
+                "successCount": 3,
+                "failCount": 0,
+                "status": module.STATUS_AVAILABLE,
+                "lastProbeAt": legacy_probe_at,
+            },
+        },
+    }
+
+    normalized = module._normalize_state(state, models_cfg)
+
+    assert set(normalized["models"]) == {MODEL_A, MODEL_B}
+    assert normalized["models"][MODEL_A]["lastProbeAt"] == legacy_probe_at
+    assert normalized["models"][MODEL_B]["status"] == module.STATUS_UNAVAILABLE
+    assert normalized["models"][MODEL_B]["successCount"] == 0
+
+
+def test_scenario_27_pinned_warning_threshold_and_stable_skip_counter(monkeypatch):
+    module = load_module()
+    models_cfg = base_models()
+    state = build_state(module, models_cfg, current=MODEL_A, mode="PINNED", pinned=MODEL_A, pinned_fail_count=1)
+    warn_calls = []
+
+    monkeypatch.setattr(module, "notify_pinned_warn", lambda model_id: warn_calls.append(model_id) or (True, "ok"))
+    monkeypatch.setattr(module, "save_json", lambda *args, **kwargs: None)
+
+    module.pinned_mode(
+        state,
+        models_cfg,
+        detection_results(
+            models_cfg,
+            {
+                MODEL_A: {"ok": False, "observation": "probe_failure"},
+                MODEL_B: {"ok": True, "observation": "probe_success"},
+            },
+        ),
+        dry_run=False,
+    )
+
+    assert state["pinnedFailCount"] == 2
+    assert warn_calls == [MODEL_A]
+
+    module.pinned_mode(
+        state,
+        models_cfg,
+        detection_results(
+            models_cfg,
+            {
+                MODEL_A: {"ok": None, "observation": "stable_skip"},
+                MODEL_B: {"ok": True, "observation": "probe_success"},
+            },
+        ),
+        dry_run=True,
+    )
+
+    assert state["pinnedFailCount"] == 2
+
+
+def test_scenario_28_pinned_success_observations_reset_fail_count(monkeypatch):
+    module = load_module()
+    models_cfg = base_models()
+    monkeypatch.setattr(module, "save_json", lambda *args, **kwargs: None)
+
+    for observation in ("probe_success", "session_success"):
+        state = build_state(module, models_cfg, current=MODEL_A, mode="PINNED", pinned=MODEL_A, pinned_fail_count=3)
+        module.pinned_mode(
+            state,
+            models_cfg,
+            detection_results(
+                models_cfg,
+                {
+                    MODEL_A: {"ok": True, "observation": observation},
+                    MODEL_B: {"ok": True, "observation": "probe_success"},
+                },
+            ),
+            dry_run=True,
+        )
+        assert state["pinnedFailCount"] == 0
+
+
+def test_scenario_29_provider_probe_classifies_failure_responses(monkeypatch, tmp_path):
+    module = load_module()
+    models_cfg = [{"id": MODEL_A, "priority": 1, "provider": "provider-a"}]
+    configure_temp_env(monkeypatch, module, tmp_path, models_cfg)
+
+    class RunResult:
+        def __init__(self, returncode=0, stdout="", stderr=""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    responses = [
+        RunResult(stdout='{"error":{"message":"quota exceeded"}}\n503'),
+        RunResult(stdout='{"error":"bad request"}\n200'),
+        RunResult(stdout='{"type":"error","error":{"message":"blocked"}}\n200'),
+        RunResult(stdout="<html>login</html>\n200"),
+        RunResult(returncode=28, stderr="operation timed out"),
+    ]
+
+    for response in responses:
+        monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: response)
+        ok, detail = module._probe_openclaw_single(models_cfg[0])
+        assert ok is False
+        assert detail
+
+
+def test_scenario_30_provider_probe_selects_endpoint_and_auth_headers(monkeypatch, tmp_path):
+    module = load_module()
+    configure_temp_env(
+        monkeypatch,
+        module,
+        tmp_path,
+        [
+            {"id": "anthropic/claude-test", "priority": 1, "provider": "anthropic-provider"},
+            {"id": MODEL_A, "priority": 2, "provider": "openai-provider"},
+        ],
+    )
+    write_json(
+        module.CONFIG_PATH,
+        {
+            "agents": {"defaults": {"model": {"primary": MODEL_A}}},
+            "models": {
+                "providers": {
+                    "anthropic-provider": {
+                        "apiKey": "anthropic-key",
+                        "baseUrl": "https://anthropic.example",
+                        "api": "anthropic-messages",
+                    },
+                    "openai-provider": {
+                        "apiKey": "openai-key",
+                        "baseUrl": "https://openai.example/v1",
+                        "api": "openai-completions",
+                    },
+                }
+            },
+        },
+    )
+    commands = []
+
+    class RunResult:
+        returncode = 0
+        stdout = '{"id":"ok"}\n200'
+        stderr = ""
+
+    def fake_run(cmd, *args, **kwargs):
+        commands.append(cmd)
+        return RunResult()
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+    assert module._probe_openclaw_single({"id": "anthropic/claude-test", "provider": "anthropic-provider"})[0] is True
+    assert module._probe_openclaw_single({"id": MODEL_A, "provider": "openai-provider"})[0] is True
+
+    anthropic_cmd, openai_cmd = commands
+    assert "https://anthropic.example/v1/messages" in anthropic_cmd
+    assert "x-api-key: anthropic-key" in anthropic_cmd
+    assert "Authorization: Bearer anthropic-key" not in anthropic_cmd
+    assert "https://openai.example/v1/chat/completions" in openai_cmd
+    assert "Authorization: Bearer openai-key" in openai_cmd

@@ -68,8 +68,10 @@ Probe skipping:
 ```text
 openclaw-model-failover/
 |-- model_failover.py
+|-- model_failover_core.py
 |-- models.example.json
 |-- notification.example.json
+|-- pyproject.toml
 |-- pytest.ini
 |-- requirements-dev.txt
 |-- docs/
@@ -78,7 +80,9 @@ openclaw-model-failover/
 |   `-- model-switch/
 |       `-- SKILL.example.md
 `-- tests/
-    `-- test_model_failover.py
+    |-- test_model_failover.py
+    |-- test_model_failover_core.py
+    `-- test_properties.py
 ```
 
 ## Configuration
@@ -170,6 +174,15 @@ If the environment is read-only, place the pytest cache under `/tmp`:
 ```
 
 The public behavior matrix is documented in `docs/test-scenarios.md`.
+
+Property tests are included in the normal pytest suite and use Hypothesis to exercise state-machine and normalization invariants with generated inputs.
+
+Mutation testing is configured with `mutmut` and is intentionally run separately because it is slower than the normal suite. The configured mutation target is `model_failover_core.py`, which contains the pure decision/state helpers; this keeps mutation feedback focused and avoids noisy mutations in shell, network, notification, and file-I/O code.
+
+```bash
+.venv/bin/mutmut run
+.venv/bin/mutmut results
+```
 
 ## Release scope
 
